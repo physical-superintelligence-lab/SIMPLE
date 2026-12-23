@@ -30,10 +30,11 @@ off. One such file runs on any Ampere-or-newer GPU (A100, RTX 30/40/50, H100, ..
 outputs on each. Builds of it still differ from one another, so the engine is built once and shared, never
 rebuilt:
 
-- **Shared files:** `model_decoder.portable.trt` and `model_encoder.portable.trt` in `gear_sonic.zip` of the Hugging
-  Face dataset `USC-PSI-Lab/SIMPLE`, unpacked to `data/gear_sonic/policy/release`. Teleop also needs the planner's,
-  `planner_sonic.portable.trt`, in the same folder.
-- **Download:** the launchers fetch missing ones (`python -m s0.sonic.portable_trt`).
+- **Shared files:** `model_decoder.portable.trt`, `model_encoder.portable.trt` and, only for teleop,
+  `planner_sonic.portable.trt`, in `gear_sonic.zip` of the Hugging Face dataset `USC-PSI-Lab/SIMPLE`, unpacked to
+  `data/gear_sonic/policy/release`.
+- **Download:** the launchers fetch the zip when an engine they need is missing (`python -m s0.sonic.portable_trt`).
+  The planner's was added on 2026-12-23, so teleop downloads an older copy of the zip again.
 - **Loading:** `scripts/run_{replay,eval,teleop}_wbc.sh` start the controller with `--portable-trt DIR` (replay: with
   `--sim-lockstep`). The controller only loads these files and stops with an error if one is missing or stale. Each
   file's header holds a hash of the ONNX model, the precision and the TensorRT version, not of the GPU.

@@ -24,9 +24,12 @@ select_portable_trt() {
     PORTABLE_TRT_ARGS=(--build-portable-trt "$dir")
     return 0
   fi
-  if [[ ! -f "$dir/model_decoder.portable.trt" || ! -f "$dir/model_encoder.portable.trt" ]]; then
-    .venv/bin/python -m s0.sonic.portable_trt
-  fi
+  for name in "$@"; do
+    if [[ ! -f "$dir/$name.portable.trt" ]]; then
+      .venv/bin/python -m s0.sonic.portable_trt "$@"
+      break
+    fi
+  done
   for name in "$@"; do
     if [[ ! -f "$dir/$name.portable.trt" ]]; then
       echo "error: the shared portable TRT engine $dir/$name.portable.trt is missing." >&2
