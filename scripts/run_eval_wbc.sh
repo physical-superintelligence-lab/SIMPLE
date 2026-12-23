@@ -62,6 +62,10 @@ if [[ -z "${CUDAToolkit_ROOT:-}" && -x "${CUDA_HOME:-}/bin/nvcc" ]]; then
   export CUDAToolkit_ROOT="$CUDA_HOME"
 fi
 
+cd "$ROOT_DIR"
+source "$ROOT_DIR/scripts/sonic_portable_trt.sh"
+select_portable_trt "$CONTROLLER_BIN" model_decoder model_encoder || exit 1
+
 : > "$CONTROLLER_LOG"
 setsid env DEPLOY="$DEPLOY" CONTROLLER_BIN="$CONTROLLER_BIN" bash -c '
   set +e +u +o pipefail
@@ -74,29 +78,13 @@ setsid env DEPLOY="$DEPLOY" CONTROLLER_BIN="$CONTROLLER_BIN" bash -c '
     --encoder-file policy/release/model_encoder.onnx \
     --input-type zmq_manager --output-type zmq --zmq-host localhost \
     --default-motion neutral_kick_R_001__A543 \
-    --disable-crc-check --sim-lockstep
-' >> "$CONTROLLER_LOG" 2>&1 &
+    --disable-crc-check --sim-lockstep "$@"
+' bash "${PORTABLE_TRT_ARGS[@]}" >> "$CONTROLLER_LOG" 2>&1 &
 CTRL_PID=$!
 
-waited=0
-limit=${CONTROLLER_WAIT:-600}
-until grep -q "G1Deploy object created successfully" "$CONTROLLER_LOG" 2>/dev/null; do
-  if ! kill -0 "$CTRL_PID" 2>/dev/null; then
-    echo "controller exited during startup" >&2
-    tail -n 30 "$CONTROLLER_LOG" >&2
-    exit 1
-  fi
-  if (( waited >= limit )); then
-    echo "controller did not become ready within ${limit}s" >&2
-    tail -n 30 "$CONTROLLER_LOG" >&2
-    exit 1
-  fi
-  sleep 1
-  waited=$((waited + 1))
-done
-echo "controller ready (${waited}s); log: $CONTROLLER_LOG"
-
-cd "$ROOT_DIR"
+echo "SONIC controller (log: $CONTROLLER_LOG)"
+source "$ROOT_DIR/scripts/sonic_controller_wait.sh"
+wait_for_sonic_controller "$CONTROLLER_LOG" "$CTRL_PID" "${CONTROLLER_WAIT:-600}" || exit 1
 
 # The viewer needs a live X display.  An inherited DISPLAY like ":0" can be
 # stale (tmux/SSH shells outlive X server restarts) and the viewer then dies at

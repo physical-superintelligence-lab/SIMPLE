@@ -105,23 +105,36 @@ if [[ -z "${CUDAToolkit_ROOT:-}" && -x "${CUDA_HOME:-}/bin/nvcc" ]]; then
   export CUDAToolkit_ROOT="$CUDA_HOME"
 fi
 
+# The shared portable TensorRT engines (the planner's too), as run_replay_wbc.sh loads them: teleop recordings must
+# run the same engine files replay does.
+SONIC_DEPLOY="$ROOT_DIR/third_party/GR00T-WholeBodyControl/gear_sonic_deploy"
+source "$ROOT_DIR/scripts/sonic_portable_trt.sh"
+select_portable_trt "$CONTROLLER_BIN" model_decoder model_encoder planner_sonic || exit 1
+
 start_controller() {
   (
     # upstream setup_env.sh/deploy.sh are not strict-mode-safe
     set +e +u +o pipefail
     source "$HOME/tools/sonic_env.sh"
-    cd "$ROOT_DIR/third_party/GR00T-WholeBodyControl/gear_sonic_deploy"
+    cd "$SONIC_DEPLOY"
     source scripts/setup_env.sh
-    # deploy.sh asks "Proceed? [Y/n]" — empty answer means yes
-    ./deploy.sh sim --input-type zmq_manager <<< ""
+    # What `deploy.sh sim --input-type zmq_manager` runs, plus the portable engines (deploy.sh cannot pass them on).
+    # Unlike deploy.sh this does not rebuild the binary first; after a C++ change, run build_sonic_controller.sh.
+    exec "$CONTROLLER_BIN" lo policy/release/model_decoder.onnx reference/example/ \
+      --obs-config policy/release/observation_config.yaml \
+      --encoder-file policy/release/model_encoder.onnx \
+      --planner-file planner/target_vel/V2/planner_sonic.onnx \
+      --input-type zmq_manager --output-type all --zmq-host localhost \
+      --default-motion neutral_kick_R_001__A543 \
+      --disable-crc-check "${PORTABLE_TRT_ARGS[@]}"
   ) >> "$LOGS/controller.log" 2>&1 &
   CTRL_PID=$!
 }
 : > "$LOGS/controller.log"   # truncate once; restarts append so crash reasons accumulate
 start_controller
-sleep "${CONTROLLER_WAIT:-10}"
-kill -0 "$CTRL_PID" 2>/dev/null || {
-  echo "  controller DIED during startup — last log lines:"; tail -15 "$LOGS/controller.log"; exit 1; }
+# Wait for readiness, not a fixed sleep: loading the engines can take longer than any fixed guess.
+source "$ROOT_DIR/scripts/sonic_controller_wait.sh"
+wait_for_sonic_controller "$LOGS/controller.log" "$CTRL_PID" "${CONTROLLER_WAIT:-600}" || exit 1
 
 # Full-body teleop is POSE mode (encoder "smpl"): the operator's whole SMPL
 # pose — legs included — maps onto the robot.  That is the point of WBC vs
@@ -208,7 +221,7 @@ supervise() {
 # supervise &
 
 echo "[3/3] sim: $ENV_ID $VIEW_FLAG  (Ctrl+C here stops everything)"
-# -u: the agent's crane/controller telemetry must appear live, not sit in a
+# -u: the agent's controller telemetry must appear live, not sit in a
 # buffer that is lost when the run is killed.
 # DEBUG=1: open a debugpy port and block until VS Code attaches ("Attach to
 # teleop_wbc" in .vscode/launch.json).  While paused at a breakpoint the sim

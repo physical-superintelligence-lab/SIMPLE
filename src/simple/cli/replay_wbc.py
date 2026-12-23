@@ -470,6 +470,16 @@ def main(
                 np.asarray(row0["observation.base_vel"], dtype=np.float64)
                 if "observation.base_vel" in row0 else None
             )
+            # An episode recorded after a settle (teleop_wbc on a task with settle()) starts where its recording did:
+            # env.reset's start pose, at rest; the task's same settle then runs before the recorded frames.
+            settle_steps = int(env_conf.get("settle_steps", 0) or 0)
+            if settle_steps:
+                if not sim_lockstep or not hasattr(task, "settle"):
+                    raise ValueError(f"episode {src_ep_id} starts with a settle, which needs --sim-lockstep and a "
+                                     f"task with settle(); got {task.uid} with sim_lockstep={sim_lockstep}")
+                obs_state = np.array([joints[name].qpos[0] for name in robot.joint_names])
+                base_pose_seed = mjData.qpos[:7].copy()
+                base_vel_seed = None
 
             def _apply_start_pose(
                 restore_base_vel: bool,
@@ -562,6 +572,8 @@ def main(
 
                 agent.begin_lockstep_session(robot.prepare_obs())
                 observation = sonic_env._get_obs()
+                if settle_steps:
+                    observation = task.settle(env.env if isinstance(env, VideoRecorder) else env, agent, settle_steps)
 
             # --- Wait for the external controller to engage and hold the robot ---
             # The live SONIC controller is the balancer; until it engages, we hold

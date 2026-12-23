@@ -83,8 +83,8 @@ def _reset_task_success_state(task) -> None:
         task._success = False
 
 
-def _save_episode_env_config(exporter, task, episode_index: int):
-    """Write the task state_dict as environment_config into episodes.jsonl."""
+def _save_episode_env_config(exporter, task, episode_index: int, env_conf: dict | None = None):
+    """Write ``env_conf`` (default: the task's state_dict now) as environment_config into episodes.jsonl."""
     from simple.utils import NumpyArrayEncoder
     meta_file = exporter.root / "meta" / "episodes.jsonl"
     if not meta_file.exists():
@@ -202,6 +202,10 @@ def _build_frame(agent, obj_names: list[str], observation, privileged_info, acti
         assert token.shape == (WBC_TOKEN_DIM,), (
             f"WBC token shape {token.shape}, expected ({WBC_TOKEN_DIM},)")
     wbc_action = np.concatenate([token, left_hand_q, right_hand_q]).astype(np.float64)
+    if action["streamed"] is not None:
+        # The in-process controller's step (PicoWbcAgent.use_streamed_sonic): exactly the token and hand targets
+        # it was streamed, as replay streams them back.
+        wbc_action = np.asarray(action["streamed"], np.float64)
 
     proprio_q = rm.get_configuration_from_actuated_joints(
         body_actuated_joint_values=proprio["body_q"],
@@ -295,8 +299,6 @@ def main(
     dr_level: Annotated[int, typer.Option()] = 0,
     record: Annotated[bool, typer.Option()] = False,
     success_criteria: Annotated[float, typer.Option()] = 3,
-    drop_settle: Annotated[float, typer.Option(help="Seconds the controller must hold a quiet, stiff pose on the crane before auto-drop releases it. The controller needs time after engagement before it is really stabilized.")] = 3.0,
-    auto_drop: Annotated[bool, typer.Option(help="Release the crane automatically once the manager is streaming (policy engaged) AND the controller holds with real gains for half a second. On by default because the manager's right-stick click depends on an SDK axis-click method that some builds do not expose, leaving no way to drop at all. --no-auto-drop for the manual click.")] = True,
 ):
     assert sim_mode in ["mujoco"], f"Invalid sim_mode {sim_mode} for teleop."
     collection_channel = inherited_collection_channel()
@@ -335,7 +337,7 @@ def main(
     assert sonic_env.spec is not None
     assert isinstance(robot, G1Sonic)
 
-    agent = PicoWbcAgent(robot, auto_drop=auto_drop, drop_settle_s=drop_settle)
+    agent = PicoWbcAgent(robot)
     agent.num_episodes = num_episodes
 
     # --- Recording setup ---
@@ -347,33 +349,49 @@ def main(
     control_decimal =  int(1/ sonic_config["SIMULATE_DT"]/render_hz)
     control_dt = control_decimal * robot.sim_dt  # = 0.02 s (50 Hz)
 
-    def _on_episode_reset():
-        """Reset per-episode agent state; the stabilization WBC holds the robot.
+    # A task with a settle runs on the in-process SONIC controller, streamed tokens as replay streams them: the start
+    # pose's hold until the operator matches it in POSE, a blend, then the operator's tokens. Its episodes record from
+    # the blend's first step, with the reset's layout and the hold's length as the replay's settle.
+    # Not for collect_sonic_motion: its scripted motion cannot match the start pose, and is recorded unblended.
+    settle_sonic = None
+    if hasattr(task, "settle") and collection_channel is None:
+        from s0.sonic.controller import SonicController
+        from s0.sonic.settle import SETTLE_STEPS
+        settle_sonic = SonicController()
+        agent.use_streamed_sonic(settle_sonic, SETTLE_STEPS)
+    reset_env_conf = None  # with a settle: task.state_dict() right after the last env.reset
+    episode_env_conf = None  # with a settle: the environment_config of the episode in progress
 
-        The agent's in-process WBC (get_stabilize_action) balances the robot
-        from spawn until robot.stabilized latches and the SONIC controller
-        takes over — the crane is disabled, matching teleop_decoupled_wbc.
-        """
-        agent._dropping = False
-        agent._hold_q = None
-        agent._catch_ticks = None
+    def _reset_env():
+        """env.reset. With a settle, the sampled layout (task.state_dict) is then reset to through
+        options["state_dict"], as replay resets an episode, so the episode starts where its replay will; it is the
+        episode's environment_config."""
+        nonlocal reset_env_conf
+        reset = env.reset()
+        if settle_sonic is not None:
+            reset_env_conf = task.state_dict()
+            reset = env.reset(options={"state_dict": reset_env_conf, "task_id": "teleop"})
+        return reset
+
+    def _on_episode_reset():
+        """Reset per-episode agent state, then hold the robot: SONIC on the reset's start pose for a task with a
+        settle, else the in-process stabilization WBC (get_stabilize_action) until robot.stabilized latches."""
         band = robot.elastic_band
         if band is not None:
-            # The in-process stabilization WBC (get_stabilize_action) balances
-            # the robot from spawn, so the crane is not needed — same as
-            # teleop_decoupled_wbc.  Leaving it enabled would only mislabel the
-            # status line and block the recording gate (elastic_done).
+            # SONIC's hold (or the stabilization WBC) keeps the robot up from spawn: no crane.
             band.enable = False
         # Reset the WBC pipeline so the robot starts from the default pose; the
         # teleop policy stays off until the operator presses the activation button.
         agent.reset_policy()
+        if settle_sonic is not None:
+            agent.begin_episode()
 
     step_pbar = None  # Progress bar for current recording episode
 
     from decoupled_wbc.control.utils.telemetry import Telemetry
     telemetry = Telemetry(window_size=100)
 
-    observation, privileged_info = env.reset()
+    observation, privileged_info = _reset_env()
     _on_episode_reset()
 
     # Read obj_names after first reset so layout is populated by domain randomization.
@@ -441,8 +459,6 @@ def main(
             now = time.monotonic()
             if now - _status_last >= 1.0:
                 _status_last = now
-                band = agent.robot.elastic_band
-                on_crane = bool(band and band.enable)
                 if not agent.unitree_bridge.cmd_received():
                     ctrl_state = "controller DOWN"
                 elif not agent.engaged:
@@ -462,10 +478,9 @@ def main(
                 # task just spams [Task] success prints with no visible effect.
                 if (terminated or truncated) and rec_state != RecordingState.RECORDING:
                     rec_txt += " | task success IGNORED (not recording)"
-                if on_crane and ctrl_state.startswith("CONTROL"):
-                    next_step = f"-> {agent.settle_progress}, then auto-drop"
-                elif on_crane:
-                    next_step = "-> engage first (A+X)"
+                if agent.holding_start_pose:
+                    next_step = ("-> holding the start pose; A+X engages POSE" if not agent.start_match
+                                 else f"-> {agent.start_match} (hands over once matched)")
                 elif "POSE" in ctrl_state:
                     next_step = "-> your body drives the robot"
                 elif "PLANNER" in ctrl_state:
@@ -473,7 +488,7 @@ def main(
                                  if "IDLE" in ctrl_state else "-> sticks to walk; A+X for POSE")
                 else:
                     next_step = "-> teleop"
-                print(f"[status] {'CRANE' if on_crane else 'free'} | {ctrl_state} | "
+                print(f"[status] {ctrl_state} | "
                       f"pelvis_z={sonic_env.mjData.qpos[2]:.2f} | {rec_txt} | "
                       f"ind={agent.rec_indicator or '-'} {next_step}")
 
@@ -487,7 +502,7 @@ def main(
                         step_pbar.close()
                         step_pbar = None
 
-                observation, privileged_info = env.reset()
+                observation, privileged_info = _reset_env()
                 _on_episode_reset()
                 obj_names = list(sonic_env.mujoco.mj_objects.keys())
                 sim_cnt = 0
@@ -529,13 +544,8 @@ def main(
                 if exporter is not None:
                     started_recording_this_tick = False
                     if rec_state == RecordingState.WAITING_FOR_LANDING:
-                        # Check if robot has landed (elastic band done) AND
-                        # teleop policy is active (operator has re-aligned and
-                        # pressed the activation button)
-                        elastic_done = (
-                            not agent._dropping
-                            and (robot.elastic_band is None or not robot.elastic_band.enable)
-                        )
+                        # Check if the teleop policy is active (operator has
+                        # re-aligned and pressed the activation button)
                         teleop_active = agent.is_teleop_active # new logic to check if teleop is active
                         # Ready = stabilization handed over (robot.stabilized
                         # latches during the stabilize phase, before SONIC
@@ -552,7 +562,14 @@ def main(
                         # for episode 2+ — inferred from the manager's stream
                         # topic (pose vs planner).
                         in_pose = "POSE" in agent.manager_mode
-                        if (elastic_done and teleop_active and standing and agent.engaged
+                        # With a settle, exactly on the handover step: the recording starts with the blend's first
+                        # step, so the settle_steps hold steps before it replay as the settle.
+                        handover = settle_sonic is None or agent.handover_tick
+                        if settle_sonic is not None and agent.handover_tick and not (
+                                teleop_active and standing and agent.engaged and in_pose):
+                            print("[Record] NOT recording this handover (not standing, or not in POSE); "
+                                  "SQUEEZE BOTH GRIPS to reset and match again")
+                        if (handover and teleop_active and standing and agent.engaged
                                 and robot.stabilized and agent.controller_holding
                                 and in_pose):
                             if collection_channel is not None:
@@ -600,6 +617,8 @@ def main(
                             step_pbar = tqdm(desc=f"Recording episode {episodes_saved + 1}", unit="frame",
                                             leave=False, position=1, bar_format="{desc} {n_fmt} {rate_fmt}")
                             print("[Record] Teleop active, starting episode recording")
+                            if settle_sonic is not None:
+                                episode_env_conf = {**reset_env_conf, "settle_steps": agent.settle_steps}
                             
                     
 
@@ -609,7 +628,7 @@ def main(
                             # supervisor released the first source frame.
                             pass
                         elif data_frame["action"]["low_cmd"] is None:
-                            # Stabilize/crane actions carry no SONIC LowCmd —
+                            # Stabilize actions carry no SONIC LowCmd —
                             # skip the frame instead of crashing; recording
                             # resumes when forwarding resumes.
                             pass
@@ -636,7 +655,7 @@ def main(
 
                         ep_idx = exporter.episode_buffer["episode_index"]
                         exporter.save_episode()
-                        _save_episode_env_config(exporter, task, ep_idx)
+                        _save_episode_env_config(exporter, task, ep_idx, episode_env_conf)
                         episodes_saved += 1
                         agent.episodes_saved = episodes_saved
                         print(f"[Record] Episode {episodes_saved} saved")
@@ -688,7 +707,7 @@ def main(
                 try:
                     ep_idx = exporter.episode_buffer["episode_index"]
                     exporter.save_episode()
-                    _save_episode_env_config(exporter, task, ep_idx)
+                    _save_episode_env_config(exporter, task, ep_idx, episode_env_conf)
                     episodes_saved += 1
                     agent.episodes_saved = episodes_saved
                     print(f"[Record] Episode {episodes_saved} saved (on quit)")

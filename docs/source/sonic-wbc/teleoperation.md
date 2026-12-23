@@ -25,15 +25,23 @@ The launcher starts the external SONIC controller and the simulation together;
 * Engaging enters **PLANNER**, then auto-advances to **POSE**; `A+X` toggles
   between them at runtime.
 
-## Stabilize and stand
+## Settle and hand over
 
-***There is no crane used***. Each episode reset disables the elastic band
-(`band.enable = False`) and the robot is held instead by an **in-process
-decoupled WBC**: the lower-body RL policy balances while the upper body ramps to
-the WBC default pose. This runs from spawn until `robot.stabilized` latches —
-max `|qvel[0:6]| < 1e-3` after at least 100 steps (1 s at 200 Hz) — at which
-point control hands over to the external SONIC controller and the terminal
-prints `Robot stabilized — handing control to the SONIC controller`.
+SONIC itself holds the robot from the first step: no crane, and no GR00T lower-body RL policy to balance it. After
+each reset, an **in-process SONIC controller** (`s0.sonic`) holds the episode's start pose for at least 1 s and until
+the operator takes over:
+
+1. The terminal prints `Settled — holding the start pose until POSE is engaged (A+X)`.
+2. In POSE, match the robot's arms. The headset and the `[status]` line name the joints that are furthest off; each arm
+   joint must be within 0.3 rad (wrists 0.5) and steady for 0.2 s.
+3. The robot then blends to your pose over 1 s. Recording starts with the first blended step.
+
+The number of hold steps is saved as `settle_steps` in the episode's `environment_config`; replay and evaluation run
+the same settle before the recorded frames. Such episodes need `--sim-lockstep` in replay. Episodes recorded without
+`settle_steps` replay from their first recorded frame, as before.
+
+This applies to tasks with a `settle()` method (`G1WholebodyXMoveBendCarryBoxSonic-v0`). On a task without it, and in
+the automated `collect-sonic-motion`, the in-process decoupled WBC still stabilizes the robot and hands over once it is still.
 
 To engage:
 
@@ -76,9 +84,9 @@ or after a 6 s fallback if that telemetry is unavailable:
 ## Workflow
 
 1. Start the stack with `run_teleop_wbc.sh`.
-2. Wait for the in-process WBC to settle the robot (`[status]` line shows
-   `free`, then the handover message).
+2. Wait for SONIC to settle the robot (`Settled — holding the start pose`).
 3. Stand in the calibration pose and press `A+X`.
-4. The manager latches control in PLANNER and advances to POSE.
+4. The manager latches control in PLANNER and advances to POSE; match the
+   robot's arms to take over.
 5. Teleoperate.
 6. Squeeze both grips to reset the episode when done.

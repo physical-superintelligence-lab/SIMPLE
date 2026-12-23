@@ -220,6 +220,16 @@ def run_sonic_wbc_eval(
             base_pose = np.asarray(row0["observation.base_pose"], dtype=np.float64)
             base_vel = np.asarray(row0["observation.base_vel"], dtype=np.float64)
             joint_state = np.asarray(row0["observation.state"], dtype=np.float64)
+            # An episode recorded after a settle starts as its recording (and replay_wbc) did: env.reset's start
+            # pose, at rest, then the task's settle before the first action.
+            settle_steps = int(env_conf.get("settle_steps", 0) or 0)
+            if settle_steps:
+                if not hasattr(sonic_env.task, "settle"):
+                    raise ValueError(
+                        f"episode {episode_id} starts with a settle, but {sonic_env.task.uid} has no settle()")
+                base_pose = sonic_env.mjData.qpos[:7].copy()
+                joint_state = np.array([sonic_env.mujoco.joints[name].qpos[0] for name in robot.joint_names])
+                base_vel = np.zeros(6)
 
             def apply_start_pose(
                 restore_base_vel: bool,
@@ -264,6 +274,8 @@ def run_sonic_wbc_eval(
             agent.begin_lockstep_session(robot.prepare_obs())
             session_id = int(agent.lockstep_barrier.session_id)  # type: ignore[union-attr]
             observation = sonic_env._get_obs()
+            if settle_steps:  # not through the VideoRecorder: the video starts at the first policy step
+                observation = sonic_env.task.settle(raw_env, agent, settle_steps)
             if isinstance(env, VideoRecorder):
                 env._init_writers(observation)
 

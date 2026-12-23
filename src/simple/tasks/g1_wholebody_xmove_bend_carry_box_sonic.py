@@ -258,6 +258,12 @@ class G1WholebodyXMoveBendCarryBoxTaskSonic(Task):
         self.reward = 0
         self.robot.reset(spawn_pose=self.layout.robot.pose)
 
+    def settle(self, env, agent, steps: int):
+        """SONIC alone holds the robot's start pose for ``steps`` control steps (s0.sonic.settle). Teleop settles
+        this way on a task with this method; replay and eval call it for the episodes recorded after a settle."""
+        from s0.sonic.settle import settle
+        return settle(env, agent, steps)
+
     def state_dict(self) -> Dict[str, Any]:
         state_dict = super().state_dict()
         state_dict.update({})  # TODO

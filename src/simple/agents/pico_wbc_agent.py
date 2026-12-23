@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: MIT
 
 import json
+import os
 import threading
 import time
 
 import cv2
+import mujoco
 import numpy as np
 import zmq
 
@@ -41,8 +43,6 @@ class PicoWbcAgent(SonicWbcAgent):
     def __init__(
         self,
         robot: G1Sonic, 
-        auto_drop: bool = False,
-        drop_settle_s: float = 3.0,
     ):
         super().__init__(robot)
 
@@ -57,10 +57,6 @@ class PicoWbcAgent(SonicWbcAgent):
         self.rec_indicator = ""
         self.sim_dt = self.robot.sonic_config["SIMULATE_DT"]
 
-        self._control_dt = 4 * self.sim_dt  # band descent + crane-hold PD integration
-
-        self._dropping = False
-        self._drop_rate = 0.15  # m/s
         self._reset_requested = False
 
         self._pub_lock = threading.Lock()
@@ -75,8 +71,163 @@ class PicoWbcAgent(SonicWbcAgent):
         self._init_token_subscriber()
         self._init_stabilize_wbc()
         
-        self.auto_drop = auto_drop
-        self.drop_settle_s = drop_settle_s
+        # Optional start-pose hold (use_streamed_sonic), in place of the stabilization WBC.
+        self._streamed_sonic = None  # the in-process SonicController that commands the robot in that mode
+        self._hold_encoder = None  # s0.sonic.settle.HoldTokenEncoder of the episode's start pose
+        self._operator = None  # the operator's latest (token, 14 natural-order hand targets) from the C++ controller
+        self.streamed_steps = 0  # the steps streamed since the last begin_episode (env.steps since env.reset)
+        self.settle_steps: int | None = None  # the pure-hold steps before the first blended one (the recording's start)
+        self._hold_min_steps = 0
+        self._hold_ticks = 0
+        self._holding = False
+        self._hold_log: list[dict] = []
+        # The handover (use_streamed_sonic): the operator's pose must match the start pose first (MATCH_TOL per
+        # shoulder and elbow joint, WRIST_EXTRA_TOL more for the wrists, which body tracking resolves worst; 0
+        # skips the match), then the streamed token blends from the hold's to the operator's over BLEND_S.
+        self.match_tol = self.MATCH_TOL
+        # The match is judged on the arms alone: while the hold keeps the robot still, the external controller's
+        # waist targets wander far from anything the operator does (logged: roll -0.4..-1.1, pitch +0.3..+0.9 rad
+        # over 27 s in POSE, with the robot's waist at 0), so they can never match.
+        self.match_tols = np.full(17, self.match_tol)
+        self.match_tols[[7, 8, 9, 14, 15, 16]] += self.WRIST_EXTRA_TOL
+        self.match_tols[:3] = np.inf
+        self.match_jitter_tol = 0.05  # rad/tick: the external targets must also be steady
+        self.match_ticks = 10  # both, for this many consecutive ticks (0.2 s)
+        self.blend_ticks = max(1, round(self.BLEND_S * 50))
+        self._match_run = 0
+        self._blend_tick: int | None = None  # ticks into the handover blend; None outside it
+        self.start_match = ""  # what the operator sees while matching (headset overlay, teleop status line)
+        self.start_match_ok = False
+
+    def use_streamed_sonic(self, sonic, min_hold_steps: int) -> None:
+        """Command the robot with ``sonic``, an in-process s0.sonic.SonicController, streaming it tokens as replay
+        does (simple.cli.replay_wbc), instead of forwarding the external C++ controller's
+        commands. From every begin_episode (call it after each env.reset) it streams the start pose's hold token
+        (s0.sonic.settle.HoldTokenEncoder, the settle) for at least ``min_hold_steps`` steps and until the operator, in
+        full-body POSE with the external controller in CONTROL, matches the start pose with the arms; then
+        blend_ticks steps of (1 - a) * hold + a * operator token and hand targets, a rising to 1; then the
+        operator's token and hands, which the external controller encodes. Each step's streamed action
+        (``streamed`` on the returned ActionCmd) is the recorded one, so the recorded actions replay the blend;
+        settle_steps, the pure-hold steps before the first blended one, is the replay's settle."""
+        self._streamed_sonic, self._hold_min_steps = sonic, int(min_hold_steps)
+        self._reset_episode_state()
+
+    def begin_episode(self) -> None:
+        """Begin the episode's hold on the robot's current pose (env.reset's start pose), on a fresh SONIC session
+        streaming tokens, as replay begins it."""
+        from s0.sonic.settle import HoldTokenEncoder
+        # At rest, as replay seeds the start pose: env.reset ends with a physics step, which leaves some velocity.
+        self.robot.mjData.qvel[:] = 0.0
+        mujoco.mj_forward(self.robot.mjModel, self.robot.mjData)
+        self._hold_encoder = HoldTokenEncoder(self.robot)
+        self._streamed_sonic.reset()
+        self._streamed_sonic.command(start=True, stop=False, planner=False)
+        self.streamed_steps = 0
+        self._reset_episode_state()
+
+    MATCH_TOL = 0.3  # rad
+    WRIST_EXTRA_TOL = 0.2  # rad
+    BLEND_S = 1.0  # s
+
+    # Body joints (MuJoCo / Unitree motor order) the start-pose match is judged on: waist and both arms.
+    _UPPER_BODY = slice(12, 29)
+    _UPPER_BODY_NAMES = ("waist_yaw", "waist_roll", "waist_pitch",
+                         *(f"{side}_{joint}" for side in ("L", "R") for joint in
+                           ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist_roll", "wrist_pitch",
+                            "wrist_yaw")))
+
+    def _reset_episode_state(self) -> None:
+        self._hold_ticks, self._holding = 0, self._streamed_sonic is not None
+        self.settle_steps, self.handover_tick = None, False
+        self._hold_log = []
+        self._hold_started = time.strftime("%Y%m%dT%H%M%S")
+        self._match_run, self._blend_tick = 0, None
+        self.start_match, self.start_match_ok = "", False
+
+    @property
+    def handover_blending(self) -> bool:
+        """True while the streamed token still blends from the start pose's hold to the operator's."""
+        return self._blend_tick is not None
+
+    def _update_match(self, in_pose_control: bool) -> bool:
+        """Whether the external controller's waist and arm targets (in POSE: the operator's pose) have matched the
+        hold's within match_tol, steadily, for match_ticks ticks; sets start_match for the operator."""
+        if not in_pose_control:
+            self._match_run, self.start_match, self.start_match_ok = 0, "", False
+            return False
+        if self.match_tol <= 0:
+            self.start_match, self.start_match_ok = "", True
+            return True
+        last, prev = self._hold_log[-1], self._hold_log[-2] if len(self._hold_log) > 1 else None
+        ext = np.asarray(last["ext_q"])[self._UPPER_BODY]
+        err = ext - np.asarray(last["hold_q"])[self._UPPER_BODY]
+        judged = np.isfinite(self.match_tols)  # the arms
+        jitter = (float(np.max(np.abs(ext - np.asarray(prev["ext_q"])[self._UPPER_BODY])[judged]))
+                  if prev is not None and prev["in_control"] else np.inf)
+        ok = bool(np.all(np.abs(err) <= self.match_tols)) and jitter <= self.match_jitter_tol
+        self._match_run = self._match_run + 1 if ok else 0
+        self.start_match_ok = self._match_run >= self.match_ticks
+        if ok:
+            self.start_match = "MATCHED - hold still"
+        else:
+            excess = np.abs(err) - self.match_tols
+            off = [i for i in np.argsort(-excess) if excess[i] > 0][:3]
+            self.start_match = ("MATCH THE ROBOT'S ARMS: " + "  ".join(
+                f"{self._UPPER_BODY_NAMES[i]} {err[i]:+.2f}" for i in off)) if off else "MATCHED - hold still"
+        return self.start_match_ok
+
+    def _log_hold_tick(self, proprio, hold_action) -> None:
+        """One start-pose hold tick: the hold's PD targets, the robot's joints, and the external SONIC controller's
+        PD targets (what it would command now, not applied: in POSE they follow the operator)."""
+        external = self.unitree_bridge.cmd_received()
+        lc = self.unitree_bridge.low_cmd
+        self._hold_log.append(dict(
+            t=time.monotonic(),
+            hold_q=[m.q for m in hold_action["low_cmd"].motor_cmd[:29]] if hold_action is not None else [np.nan] * 29,
+            body_q=np.asarray(proprio["body_q"], float)[:29],
+            ext_q=[lc.motor_cmd[i].q for i in range(29)] if external else [np.nan] * 29,
+            ext_kp_max=max(lc.motor_cmd[i].kp for i in range(29)) if external else 0.0,
+            engaged=self.engaged, mode=getattr(self, "_manager_mode", "") if self.engaged else "OFF",
+            in_control=self._external_in_control()))
+        if self._hold_ticks % 50 == 0 and self._hold_ticks >= self._hold_min_steps:
+            print(f"[PicoWbc] hold: {self._hold_match_text()}")
+        if self._hold_ticks % 250 == 249:
+            # Every 5 s, so a hold that never hands over (or a killed run) still leaves its log.
+            from pathlib import Path
+            path = Path(os.environ.get("TELEOP_HOLD_LOG_DIR", "logs/teleop_wbc_holds")) / f"hold_{self._hold_started}.npz"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(path, **self._pack_hold_log())
+
+    def _hold_match_text(self, window: int = 15) -> str:
+        """The external controller's upper-body targets against the held pose: the worst joints, and how steady
+        the targets were over the last ``window`` ticks."""
+        recent = self._hold_log[-window:]
+        if not recent or not recent[-1]["in_control"]:
+            return "external controller not in CONTROL yet (POSE not engaged)"
+        ext = np.array([r["ext_q"] for r in recent])[:, self._UPPER_BODY]
+        err = ext[-1] - np.asarray(recent[-1]["hold_q"])[self._UPPER_BODY]
+        worst = np.argsort(-np.abs(err))[:3]
+        steady = float(np.max(np.abs(np.diff(ext, axis=0)))) if len(ext) > 1 else float("nan")
+        return (f"mode {recent[-1]['mode']}, max |operator - start pose| {np.max(np.abs(err)):.2f} rad ("
+                + ", ".join(f"{self._UPPER_BODY_NAMES[i]} {err[i]:+.2f}" for i in worst)
+                + f"), target jitter {steady:.3f} rad/tick")
+
+    def _pack_hold_log(self) -> dict:
+        log = self._hold_log
+        packed = {key: np.array([r[key] for r in log]) for key in log[0]} if log else {}
+        if packed:
+            packed["t"] = packed["t"] - packed["t"][0]
+        return packed
+
+    @property
+    def holding_start_pose(self) -> bool:
+        return self._holding
+
+    def _external_in_control(self) -> bool:
+        """The external controller is in CONTROL (it publishes g1_debug only there) with real position gains."""
+        lc = self.unitree_bridge.low_cmd
+        return (self._wbc_debug is not None and self._wbc_debug.age_s < 0.1 and self.unitree_bridge.cmd_received()
+                and max(lc.motor_cmd[i].kp for i in range(29)) > 5.0)
 
     @property
     def reset_requested(self) -> bool:
@@ -457,9 +608,6 @@ class PicoWbcAgent(SonicWbcAgent):
             elif raw.startswith(b"planner"):
                 self._manager_mode = "PLANNER/VR_3PT"
 
-    #: crane length that puts the pelvis at standing height (anchor is 1.0 m)
-    STAND_BAND_LENGTH =  -0.2 # -0.25
-
     @property
     def controller_holding(self) -> bool:
         """True when the SONIC controller is commanding with real position
@@ -468,13 +616,6 @@ class PicoWbcAgent(SonicWbcAgent):
             return False
         lc = self.unitree_bridge.low_cmd
         return max(lc.motor_cmd[i].kp for i in range(29)) > 5.0
-
-    @property
-    def settle_progress(self) -> str:
-        """How close the controller is to being trusted with the robot."""
-        need = getattr(self, "settle_frames", 150)
-        have = getattr(self, "_stiff_frames", 0)
-        return f"settling {have / 50:.1f}/{need / 50:.1f}s"
 
     @property
     def manager_mode(self) -> str:
@@ -552,6 +693,14 @@ class PicoWbcAgent(SonicWbcAgent):
             for eye in (left_bgr, right_bgr):
                 cv2.circle(eye, (x + 12, y_rec - th // 2), 12, color, -1)
                 cv2.putText(eye, label, (x + 32, y_rec), font, scale, color, thickness)
+        if self._holding and self.start_match:
+            # The start-pose match, centered low in each eye: yellow while matching, green once matched.
+            color = (0, 200, 0) if self.start_match.startswith("MATCHED") else (0, 220, 255)
+            for eye in (left_bgr, right_bgr):
+                for row, text in enumerate(self.start_match.split(": ", 1)):  # the headline, then the joints
+                    (tw2, _), _ = cv2.getTextSize(text, font, 0.8, thickness)
+                    cv2.putText(eye, text, ((eye.shape[1] - tw2) // 2, eye.shape[0] - 90 + 34 * row), font, 0.8,
+                                color, thickness)
         stereo = np.concatenate([left_bgr, right_bgr], axis=1)
         self._frame_buffer.put(stereo)
 
@@ -563,7 +712,10 @@ class PicoWbcAgent(SonicWbcAgent):
         self._poll_manager_liveness()
         self._poll_planner()
 
-        # Stabilization phase (mirrors PicoDecoupledAgent.get_action): until
+        if self._streamed_sonic is not None:
+            return self._streamed_action()
+
+        # Without a settle (use_streamed_sonic): the stabilization phase (mirrors PicoDecoupledAgent.get_action): until
         # the floating base settles after spawn/reset, run the in-process
         # decoupled WBC toward its default pose instead of forwarding the
         # external SONIC controller's commands.
@@ -603,6 +755,60 @@ class PicoWbcAgent(SonicWbcAgent):
             wbc_debug=wbc_debug,  # tick-synced token + reconstructed LowCmd
         )
 
+    def _streamed_action(self) -> ActionCmd:
+        """One step of the in-process SONIC controller (use_streamed_sonic): hold, blend or the operator."""
+        from simple.agents.replay_wbc_agent import NATURAL_TO_DEX3_MOTOR
+        ctrl = self._poll_ctrl()
+        if ctrl is not None and bool(ctrl.get("reset_env", [False])[0]):
+            self._reset_requested = True
+            print("[PicoWbc] Environment reset requested")
+        snapshot = self._wbc_debug.get_synced() if self._wbc_debug is not None else None
+        if snapshot is not None and snapshot.get("token") is not None and self._external_in_control():
+            # The operator's token, and the hand targets the external controller tracks (Dex3 motor order there).
+            motor_to_natural = np.array([0, 1, 2, 5, 6, 3, 4])
+            self._operator = (np.asarray(snapshot["token"], np.float64).ravel(), np.concatenate([
+                np.asarray(snapshot[f"{side}_hand_action"], np.float64)[motor_to_natural]
+                for side in ("left", "right")]))
+        hold_token, hold_hands = self._hold_encoder.token(), np.asarray(self._hold_encoder.hands, np.float64)
+        self.handover_tick = False
+        if self._holding:
+            token, hands = hold_token, hold_hands
+        elif self._blend_tick is not None:
+            self._blend_tick += 1
+            alpha = self._blend_tick / self.blend_ticks
+            token = (1 - alpha) * hold_token + alpha * self._operator[0]
+            hands = (1 - alpha) * hold_hands + alpha * self._operator[1]
+            if self._blend_tick >= self.blend_ticks:
+                self._blend_tick = None
+                print("[PicoWbc] Handover blend done — the operator has the robot")
+        else:
+            token, hands = self._operator
+        self._streamed_sonic.pose(token, hands[:7][NATURAL_TO_DEX3_MOTOR], hands[7:][NATURAL_TO_DEX3_MOTOR])
+        proprio = self.robot.prepare_obs()
+        action = self._streamed_sonic.step(proprio)
+        self.streamed_steps += 1
+        if self._holding:
+            self._log_hold_tick(proprio, action)
+            in_pose_control = (self._hold_ticks >= self._hold_min_steps and self.engaged
+                               and getattr(self, "_manager_mode", "").startswith("POSE")
+                               and self._external_in_control() and self._operator is not None)
+            # The operator must first match the start pose: handing over on POSE alone jumps the arms to wherever
+            # the operator stands.
+            if self._update_match(in_pose_control):
+                # This step was still the hold's: the blend, and the recording, start with the next one.
+                self._holding, self.handover_tick = False, True
+                self.settle_steps = self.streamed_steps
+                self.robot.mark_stabilized()
+                self._blend_tick = 0
+                print(f"[PicoWbc] POSE engaged and the start pose matched after {self.settle_steps} hold steps — "
+                      f"blending the token to the operator's over {self.blend_ticks} steps; at handover: "
+                      f"{self._hold_match_text()}")
+            else:
+                if self._hold_ticks == self._hold_min_steps:
+                    print("[PicoWbc] Settled — holding the start pose until POSE is engaged (A+X)")
+                self._hold_ticks += 1
+        return ActionCmd("wbc_torque", **action.parameters, streamed=np.concatenate([token, hands]))
+
     def reset_policy(self):
         """Reset for a new episode.
 
@@ -612,12 +818,10 @@ class PicoWbcAgent(SonicWbcAgent):
         from the previous episode are not treated as engagement.
         """
         self.unitree_bridge.reset()
-        # re-capture the crane hold pose from the new episode's spawn stance
-        self._hold_q = None
-        self._catch_ticks = None
         # Reset the stabilization WBC so the next episode ramps to the default
         # pose from scratch (mirrors PicoDecoupledAgent.reset_policy).
         self._wbc_policy.reset(init_time=time.monotonic())
+        self._reset_episode_state()
         self._cached_target_q = None
         self._cached_left_hand_q = None
         self._cached_right_hand_q = None
