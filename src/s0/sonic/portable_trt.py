@@ -9,10 +9,10 @@ token sequence only replays (in a contact-rich, chaotic rollout) through the eng
 reproduce across machines as long as all of them run the same engine files: these. scripts/run_{replay,eval,teleop}_wbc.sh
 load them with --portable-trt, and s0.sonic.controller in process. docs/source/sonic-wbc/reproducibility.md.
 
-    python -m s0.sonic.portable_trt      # download the engines that are missing
+    python -m s0.sonic.portable_trt [NAME ...]      # download the engines that are missing (default: all three)
 
 The planner's engine (planner_sonic.portable.trt) is only for teleop, whose C++ controller also runs the locomotion
-planner; it is not in the zip. After changing the ONNX
+planner. A gear_sonic.zip from before 2026-12-23 did not have it; it is then downloaded again. After changing the ONNX
 models or the TensorRT version, SONIC_BUILD_PORTABLE_TRT=1 builds new engines into logs/portable_trt.
 """
 
@@ -23,17 +23,18 @@ import sys
 from simple.utils import resolve_data_path
 
 RELEASE = "gear_sonic/policy/release"
-ENGINES = ("model_decoder.portable.trt", "model_encoder.portable.trt")  # the ones in gear_sonic.zip
+ENGINES = ("model_decoder", "model_encoder", "planner_sonic")  # <name>.portable.trt in gear_sonic.zip
 
 
-def fetch() -> None:
-    """Download the engines that are missing. The run scripts check the ones they load, so a failure only warns here."""
-    for name in ENGINES:
+def fetch(names=ENGINES) -> None:
+    """Download the engines in ``names`` that are missing. The run scripts check the ones they load, so a failure only
+    warns here."""
+    for name in names:
         try:
-            resolve_data_path(f"{RELEASE}/{name}", auto_download=True)
+            resolve_data_path(f"{RELEASE}/{name}.portable.trt", auto_download=True)
         except Exception as exc:
-            print(f"warning: could not get {name} ({type(exc).__name__}: {exc})", file=sys.stderr)
+            print(f"warning: could not get {name}.portable.trt ({type(exc).__name__}: {exc})", file=sys.stderr)
 
 
 if __name__ == "__main__":
-    fetch()
+    fetch(sys.argv[1:] or ENGINES)
