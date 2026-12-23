@@ -180,6 +180,10 @@ class G1Sonic(CuRoboMixin,Humanoid,Robot,HeadCamMountable,HasDexterousHand):
             )
         return self._stabilized
 
+    def mark_stabilized(self) -> None:
+        """Latch ``stabilized`` now: another controller has already settled the robot (a task's settle)."""
+        self._stabilized = True
+
     def setup_control(self, mjData, mjModel, **kwargs)-> Tuple[dict[str, Any], dict[str, Any]]:
         """ Called after environment reset, ... 
         """

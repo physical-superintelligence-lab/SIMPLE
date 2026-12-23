@@ -40,6 +40,9 @@ def get_data_dir() -> str:
 def _parse_zip_file_from_rel_path(rel_path: str) -> str:
     rel_path = rel_path.rstrip("/")
 
+    if rel_path.startswith("gear_sonic/"):  # the SONIC controller's checkpoints and TensorRT engines
+        return "gear_sonic.zip"
+
     pattern = r"^vMaterials_2/(?:[^/]+/)*[^/]+\.mdl$"
     match = re.match(pattern, rel_path)
     if match:

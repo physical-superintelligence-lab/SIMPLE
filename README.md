@@ -23,6 +23,7 @@ Contributors: [Songlin Wei](https://songlin.github.io/)\*, [Zhenhao Ni](https://
 
 
 ## 📢 News & Updates
++ [x] [2026-12-23] SONIC teleop is smoothed: it holds the robot's start pose until the operator's arms match it, then blends over to the operator, and now supports TensorRT engines that [reproduce recordings across GPUs](docs/source/sonic-wbc/reproducibility.md). Rebuild the docker image (or the SONIC controller) to use it. See [Teleoperation](docs/source/sonic-wbc/teleoperation.md#settle-and-hand-over).
 + [x] [2026-11-11] SIMPLE now runs on `IsaacSim 6.2` (with `IsaacLab 3.0`) + `MuJoCo 3.12` on Python 3.12, on the [`isaacsim-6.2-mujoco-3.12`](https://github.com/physical-superintelligence-lab/SIMPLE/tree/isaacsim-6.2-mujoco-3.12) branch (docker image `simple:20261027`). The `main` branch stays on `IsaacSim 4.5` + `MuJoCo 3.3`.
 + [x] [2026-11-11] We release Psi0 checkpoints finetuned on the decoupled-WBC Teleop and MP tasks: [Psi0-SIMPLE-decoupled-wbc-Teleop](https://huggingface.co/USC-PSI-Lab/Psi0-SIMPLE-decoupled-wbc-Teleop) (12 tasks) and [Psi0-SIMPLE-decoupled-wbc-MP](https://huggingface.co/USC-PSI-Lab/Psi0-SIMPLE-decoupled-wbc-MP) (5 tasks).
 + [x] [2026-11-09] Stability and evaluation fixes for decoupled-WBC tasks and Psi0 eval tooling (PR #33). See [Release Notes](#-release-notes).

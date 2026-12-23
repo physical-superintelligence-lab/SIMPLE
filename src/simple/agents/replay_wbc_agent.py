@@ -30,6 +30,11 @@ from simple.agents.lockstep_unitree_bridge import LockstepUnitreeBridge
 # The recorded LeRobot `action` is [token(64) | left_hand(7) | right_hand(7)].
 from simple.cli._decoupled_wbc_recording import WBC_TOKEN_DIM
 
+# Recorded hands are in natural joint order (thumb0-2, index0-1, middle0-1; teleop_wbc's _build_frame converts
+# the HandCmd it records). The controller copies left/right_hand_joints straight into Dex3 motor slots (thumb0-2,
+# middle0-1, index0-1), so swap index/middle back before sending. The permutation is its own inverse.
+NATURAL_TO_DEX3_MOTOR = np.array([0, 1, 2, 5, 6, 3, 4])
+
 
 class _TokenInjector:
     """Feeds the recorded 64-dim token into the SONIC controller over ZMQ.
@@ -313,6 +318,8 @@ class ReplayWbcAgent:
         self._check_token_dim(action_vec)
         left_hand = action_vec[WBC_TOKEN_DIM:WBC_TOKEN_DIM + 7] if action_vec.shape[0] >= WBC_TOKEN_DIM + 7 else None
         right_hand = action_vec[WBC_TOKEN_DIM + 7:WBC_TOKEN_DIM + 14] if action_vec.shape[0] >= WBC_TOKEN_DIM + 14 else None
+        left_hand = None if left_hand is None else left_hand[NATURAL_TO_DEX3_MOTOR]
+        right_hand = None if right_hand is None else right_hand[NATURAL_TO_DEX3_MOTOR]
         snapshot = None
         if self.lockstep_barrier is not None:
             snapshot = self.lockstep_barrier.commit_boundary(

@@ -138,6 +138,12 @@ if [[ -z "${CUDAToolkit_ROOT:-}" && -x "${CUDA_HOME:-}/bin/nvcc" ]]; then
   export CUDAToolkit_ROOT="$CUDA_HOME"
 fi
 
+# Lockstep replays through the shared portable TensorRT engines, the ones recordings are made with.
+if (( SIM_LOCKSTEP )); then
+  source "$ROOT_DIR/scripts/sonic_portable_trt.sh"
+  select_portable_trt "$CONTROLLER_BIN" model_decoder model_encoder || exit 1
+fi
+
 start_controller() {
   (
     # upstream setup_env.sh/deploy.sh are not strict-mode-safe
@@ -152,7 +158,7 @@ start_controller() {
         --encoder-file policy/release/model_encoder.onnx \
         --input-type zmq_manager --output-type zmq --zmq-host localhost \
         --default-motion neutral_kick_R_001__A543 \
-        --disable-crc-check --sim-lockstep
+        --disable-crc-check --sim-lockstep "${PORTABLE_TRT_ARGS[@]}"
     else
       # deploy.sh asks "Proceed? [Y/n]" — empty answer means yes.  zmq_manager so
       # the controller reads the tokens the replay CLI injects on the ZMQ pose topic.
@@ -170,18 +176,8 @@ start_controller
 # its command SUB conflates the engage handshake away and the policy engages
 # mid-playback (robot falls).  The controller prints this once all control
 # threads are up.
-READY_MARKER="G1Deploy object created successfully"
-CONTROLLER_WAIT="${CONTROLLER_WAIT:-600}"
-waited=0
-until grep -q "$READY_MARKER" "$LOGS/controller.log" 2>/dev/null; do
-  kill -0 "$CTRL_PID" 2>/dev/null || {
-    echo "  controller DIED during startup — last log lines:"; tail -15 "$LOGS/controller.log"; exit 1; }
-  if (( waited >= CONTROLLER_WAIT )); then
-    echo "  controller not ready after ${CONTROLLER_WAIT}s — last log lines:"; tail -15 "$LOGS/controller.log"; exit 1
-  fi
-  sleep 2; waited=$((waited + 2))
-done
-echo "  controller ready (${waited}s)"
+source "$ROOT_DIR/scripts/sonic_controller_wait.sh"
+wait_for_sonic_controller "$LOGS/controller.log" "$CTRL_PID" "${CONTROLLER_WAIT:-600}" || exit 1
 
 # Supervisor: the controller exits on its own when its 500 ms rt/lowstate
 # watchdog trips or a safety check fails — that would freeze the rest of the
