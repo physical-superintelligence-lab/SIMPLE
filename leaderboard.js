@@ -50,6 +50,10 @@
       name: 'ACT', type: 'IL',
       s: { XMovePick: [10, 10, 5], BendPick: [10, 9, 9], Handover: [7, 7, 10], 'Mobile P&P': [5, 5, 5], Grasp: [10, 10, 8], XMoveBendPick: [9, 10, 10] },
     },
+    {
+      name: "HonorManip0.6", type: "VLA",
+      s: { XMovePick: [10, 10, 9], BendPick: [10, 10, 10], Handover: [10, 9, 10], "Mobile P&P": [8, 9, 7], Grasp: [10, 10, 10], XMoveBendPick: [9, 9, 10] },
+    },
   ];
 
   /* ---------- Metric computation ---------- */
