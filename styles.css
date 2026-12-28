@@ -628,6 +628,15 @@ main { width: 100%; }
 }
 .is-visible .bar-fill { width: var(--w); }
 .note { color: var(--ink-mut); font-size: 0.86rem; margin: 18px 0 0; }
+.note code {
+  font-family: 'SF Mono', ui-monospace, 'Cascadia Code', Menlo, monospace;
+  font-size: 0.92em;
+  padding: 2px 7px;
+  border-radius: 6px;
+  color: var(--ink);
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  border: 1px solid var(--glass-brd);
+}
 
 /* ============================================================
    Benchmark table
@@ -786,6 +795,28 @@ main { width: 100%; }
   background: color-mix(in srgb, var(--ink) 8%, transparent);
   border: 1px solid var(--glass-brd);
 }
+
+.lb-row--info { cursor: help; }
+.lb-row--info:focus-visible { outline: 2px solid var(--cyan); outline-offset: -2px; }
+
+.lb-pop {
+  position: fixed;
+  z-index: 1000;
+  max-width: min(360px, calc(100vw - 16px));
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--menu-bg);
+  border: 1px solid var(--glass-brd-2);
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: blur(var(--blur));
+  -webkit-backdrop-filter: blur(var(--blur));
+  color: var(--ink);
+  font-size: 0.86rem;
+  line-height: 1.55;
+  pointer-events: none;
+}
+.lb-pop[hidden] { display: none; }
+.lb-pop__key { color: var(--ink-mut); font-weight: 600; }
 
 .inline-link {
   color: var(--cyan);
